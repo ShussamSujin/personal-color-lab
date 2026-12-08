@@ -418,6 +418,17 @@
             구글 사이트 도구 등 임베드 환경에서는 브라우저 보안 정책으로 실시간 웹캠이 제한될 수 있어요. 이럴 땐 <strong>기기 카메라로 찍기</strong> 또는 <strong>사진 올리기</strong>를 이용해 주세요!
           </p>
 
+          <div class="p-3 rounded-2xl bg-[#FFFDF7] border-2 border-[#332824] space-y-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-xs font-extrabold mr-1">사람 뒤 배경</span>
+              <button type="button" data-bg-mode="gray" class="sketch-btn px-2.5 py-1 text-[11px] font-bold" style="background:#E2EEF9">회색</button>
+              <button type="button" data-bg-mode="white" class="sketch-btn px-2.5 py-1 text-[11px] font-bold" style="background:#FFFDF7">흰색</button>
+              <button type="button" data-bg-mode="original" class="sketch-btn px-2.5 py-1 text-[11px] font-bold" style="background:#FFFDF7">원본</button>
+              <button type="button" id="pickWhiteBtn" class="sketch-btn px-2.5 py-1 text-[11px] font-bold ml-auto" style="background:#FFFDF7">흰 종이로 정밀 보정</button>
+            </div>
+            <p id="visionStatus" class="text-[11px] font-bold leading-snug">사진을 찍으면 사람 윤곽 뒤 배경을 자동으로 정리해요. 카메라가 어둡거나 푸르게 찍혀도 보정해서 읽어요.</p>
+          </div>
+
           <div id="autoToneBox" class="hidden p-3 rounded-2xl bg-[#E2EEF9] border-2 border-[#332824] text-xs leading-relaxed">
             <!-- 자동 색감 분석 결과 -->
           </div>
@@ -576,6 +587,7 @@
       </div>
     </section>
   </main>
+  <footer class="text-center text-xs font-bold py-6" style="color:#332824;opacity:.75">© 2026 Google Certified Trainer &amp; Innovator Sujin Lee</footer>
 
   <div id="toast" class="toast-box" role="status" aria-live="polite"></div>
 
@@ -1009,6 +1021,7 @@
         canvas.classList.remove('hidden');
         document.getElementById('snapCamBtn').disabled = true;
         state.hasCustomPhoto = true;
+        onNewPhoto();
         showToast('사진 촬영 완료! 이제 아래 5색 시트를 대보고 색감 분석을 해보세요.');
       });
 
@@ -1016,6 +1029,7 @@
       function handlePhotoFile(e) {
         const file = e.target.files?.[0];
         if (!file) return;
+        e.target.value = '';
         const reader = new FileReader();
         reader.onload = (ev) => {
           const img = new Image();
@@ -1031,6 +1045,7 @@
             document.getElementById('cameraVideo').classList.add('hidden');
             canvas.classList.remove('hidden');
             state.hasCustomPhoto = true;
+            onNewPhoto();
             showToast('사진이 올라갔어요! 5색 시트 비교와 자동 색감 분석을 해보세요.');
           };
           img.src = ev.target.result;
@@ -1048,6 +1063,7 @@
 
       // 사진 색감 자동 분석
       document.getElementById('analyzeToneBtn').addEventListener('click', analyzePhotoTone);
+      initPhotoEngineUI();
 
       // 3초 타이머
       document.getElementById('timerBtn').addEventListener('click', () => {
@@ -1078,48 +1094,354 @@
       document.getElementById('completeDiagBtn').addEventListener('click', completeDiagnosis);
     }
 
-    function analyzePhotoTone() {
+    // ==================== 사진 보정·분석 엔진 v2 ====================
+    // 화질이 좋지 않은 카메라(어둡게·푸르게 찍히는 디벗 전면 카메라 등)를 감안해서
+    // ① 사람 윤곽 뒤 배경 교체 ② 볼·이마 피부만 읽기 ③ 조명 색·밝기 보정 ④ 상대값 판정을 해요.
+    const VISION_CFG = {
+      lib: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0',
+      faceModel: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+      segModel: 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite',
+      timeoutMs: 25000
+    };
+    // 판정 기준(수업에서 키트 결과와 비교해 보고 조정할 수 있는 값)
+    const TONE_CFG = {
+      warmHue: 55,   // 보정된 피부색의 색상각(도). 이보다 크면 노란 기(웜), 작으면 붉은·푸른 기(쿨)
+      hueBand: 5,    // 이 범위 안이면 "경계"로 표시
+      lightL: 64,    // 보정된 피부 밝기 L*. 이보다 크면 밝은 계절(봄·여름)
+      lightBand: 4,
+      minSkinY: 45,  // 보정 전 피부 밝기(0~255)가 이보다 낮으면 "너무 어두움"
+      maxClip: 0.2   // 피부 픽셀 중 하얗게 날아간 비율이 이보다 높으면 "너무 밝음"
+    };
+    const BG_COLORS = { gray: [217, 217, 217], white: [255, 255, 255] };
+    const photo = { orig: null, mask: null, face: null, white: null, bg: 'gray', ready: null, visionOk: null, seq: 0 };
+    let visionPromise = null;
+
+    function withTimeout(p, ms) {
+      return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), ms))]);
+    }
+
+    function loadVision() {
+      if (!visionPromise) {
+        visionPromise = withTimeout((async () => {
+          const mp = await import(VISION_CFG.lib + '/vision_bundle.mjs');
+          const fileset = await mp.FilesetResolver.forVisionTasks(VISION_CFG.lib + '/wasm');
+          const [face, seg] = await Promise.all([
+            mp.FaceLandmarker.createFromOptions(fileset, {
+              baseOptions: { modelAssetPath: VISION_CFG.faceModel }, runningMode: 'IMAGE', numFaces: 1
+            }),
+            mp.ImageSegmenter.createFromOptions(fileset, {
+              baseOptions: { modelAssetPath: VISION_CFG.segModel }, runningMode: 'IMAGE',
+              outputCategoryMask: false, outputConfidenceMasks: true
+            })
+          ]);
+          return { face, seg };
+        })(), VISION_CFG.timeoutMs).catch(err => { console.warn('[퍼스널컬러] 윤곽 인식 모델을 불러오지 못했어요:', err); return null; });
+      }
+      return visionPromise;
+    }
+
+    function setVisionStatus(text, tone) {
+      const el = document.getElementById('visionStatus');
+      if (!el) return;
+      el.textContent = text;
+      el.style.color = tone === 'warn' ? '#B4441C' : tone === 'ok' ? '#4E7D28' : '#332824';
+    }
+
+    // 새 사진이 캔버스에 그려진 직후 호출
+    function onNewPhoto() {
       const canvas = document.getElementById('photoCanvas');
-      const ctx = canvas.getContext('2d');
-      // 중앙 얼굴 영역 픽셀 샘플링
-      const w = canvas.width;
-      const h = canvas.height;
-      const sx = Math.floor(w * 0.35);
-      const sy = Math.floor(h * 0.25);
-      const sw = Math.floor(w * 0.3);
-      const sh = Math.floor(h * 0.25);
-      const data = ctx.getImageData(sx, sy, sw, sh).data;
-      let rSum = 0, gSum = 0, bSum = 0, count = 0;
-      for (let i = 0; i < data.length; i += 16) {
-        rSum += data[i];
-        gSum += data[i + 1];
-        bSum += data[i + 2];
-        count++;
-      }
-      const r = rSum / count;
-      const g = gSum / count;
-      const b = bSum / count;
-      const warmth = (r * 0.5 + g * 0.5) - b; // 노란 기 vs 푸른 기
-      const brightness = (r + g + b) / 3;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      photo.orig = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      photo.mask = null; photo.face = null; photo.white = null; photo.visionOk = null;
+      const seq = ++photo.seq;
+      state.pickWhite = false;
+      document.getElementById('autoToneBox').classList.add('hidden');
+      updateWhiteBtn();
+      setVisionStatus('사람 윤곽을 찾는 중이에요… (처음 한 번은 몇 초 걸려요)');
+      photo.ready = processVision(seq);
+      return photo.ready;
+    }
 
-      let suggested = 'spring';
-      if (warmth >= 28) {
-        suggested = brightness >= 175 ? 'spring' : 'autumn';
+    async function processVision(seq) {
+      const vision = await loadVision();
+      if (seq !== photo.seq) return;
+      if (!vision) {
+        photo.visionOk = false;
+        setVisionStatus('윤곽 인식을 불러오지 못해 배경은 그대로 두고, 가운데 피부색으로 간단 분석해요.', 'warn');
+        return;
+      }
+      try {
+        const w = photo.orig.width, h = photo.orig.height;
+        const src = document.createElement('canvas');
+        src.width = w; src.height = h;
+        src.getContext('2d').putImageData(photo.orig, 0, 0);
+
+        const fr = vision.face.detect(src);
+        if (fr.faceLandmarks && fr.faceLandmarks.length) {
+          photo.face = fr.faceLandmarks[0].map(p => ({ x: p.x * w, y: p.y * h }));
+        }
+
+        const sr = vision.seg.segment(src);
+        const cm = sr.confidenceMasks && sr.confidenceMasks[0];
+        if (cm) {
+          const mw = cm.width, mh = cm.height;
+          const mdata = cm.getAsFloat32Array();
+          const mask = new Float32Array(w * h);
+          for (let y = 0; y < h; y++) {
+            const my = Math.min(mh - 1, Math.floor(y * mh / h));
+            for (let x = 0; x < w; x++) {
+              const mx = Math.min(mw - 1, Math.floor(x * mw / w));
+              mask[y * w + x] = mdata[my * mw + mx];
+            }
+          }
+          // 모델에 따라 사람/배경 값이 뒤집혀 나올 수 있어 얼굴(없으면 화면 가운데) 위치로 확인해요.
+          const cx = photo.face ? Math.round(photo.face[4].x) : Math.round(w / 2);
+          const cy = photo.face ? Math.round(photo.face[4].y) : Math.round(h / 2);
+          const centerVal = mask[Math.max(0, Math.min(h - 1, cy)) * w + Math.max(0, Math.min(w - 1, cx))];
+          if (centerVal < 0.5) for (let i = 0; i < mask.length; i++) mask[i] = 1 - mask[i];
+          let personArea = 0;
+          for (let i = 0; i < mask.length; i += 7) if (mask[i] > 0.5) personArea++;
+          const ratio = personArea / (mask.length / 7);
+          if (ratio > 0.03 && ratio < 0.97) photo.mask = mask;
+          sr.close && sr.close();
+        }
+        photo.visionOk = true;
+        if (!photo.face) setVisionStatus('얼굴을 찾지 못했어요. 얼굴이 화면 가운데에 크게 오도록 다시 찍어 주세요.', 'warn');
+        else if (!photo.mask) setVisionStatus('얼굴은 찾았지만 윤곽이 또렷하지 않아 배경은 그대로 두었어요.', 'warn');
+        else setVisionStatus('사람 윤곽 뒤 배경을 정리했어요!', 'ok');
+      } catch (err) {
+        console.warn('[퍼스널컬러] 윤곽 인식 중 오류:', err);
+        photo.visionOk = false;
+        setVisionStatus('윤곽 인식 중 문제가 생겨 배경은 그대로 두었어요.', 'warn');
+      }
+      if (seq === photo.seq) renderPhoto();
+    }
+
+    // 배경 교체 결과(또는 원본)를 캔버스에 그리기
+    function renderPhoto(forceOriginal) {
+      if (!photo.orig) return;
+      const canvas = document.getElementById('photoCanvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const bg = BG_COLORS[photo.bg];
+      if (forceOriginal || !photo.mask || !bg) { ctx.putImageData(photo.orig, 0, 0); return; }
+      const out = new ImageData(new Uint8ClampedArray(photo.orig.data), photo.orig.width, photo.orig.height);
+      const d = out.data, m = photo.mask;
+      for (let i = 0, p = 0; p < m.length; i += 4, p++) {
+        // 경계가 자연스럽도록 0.35~0.65 구간을 부드럽게 섞어요.
+        let a = (m[p] - 0.35) / 0.3; a = a < 0 ? 0 : a > 1 ? 1 : a;
+        if (a >= 1) continue;
+        d[i] = d[i] * a + bg[0] * (1 - a);
+        d[i + 1] = d[i + 1] * a + bg[1] * (1 - a);
+        d[i + 2] = d[i + 2] * a + bg[2] * (1 - a);
+      }
+      ctx.putImageData(out, 0, 0);
+    }
+
+    // ---- 색 계산 도구 ----
+    const srgbToLin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const linToSrgb = v => { v = v < 0 ? 0 : v > 1 ? 1 : v; return Math.round(255 * (v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)); };
+    const lumaOf = (r, g, b) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const clampNum = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+    function median(arr) { const a = Float64Array.from(arr).sort(); return a.length ? a[Math.floor(a.length / 2)] : 0; }
+    function linToLab(r, g, b) {
+      const X = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+      const Y = (0.2126 * r + 0.7152 * g + 0.0722 * b);
+      const Z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+      const f = t => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+      return { L: 116 * f(Y) - 16, a: 500 * (f(X) - f(Y)), b: 200 * (f(Y) - f(Z)) };
+    }
+
+    // 볼·이마 피부 픽셀 모으기 (얼굴을 못 찾으면 가운데 영역에서 피부색 비슷한 픽셀만)
+    function collectSkin() {
+      const { data, width: w, height: h } = photo.orig;
+      const px = [];
+      const push = (x, y) => {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        if (photo.mask && photo.mask[y * w + x] < 0.5) return;
+        const i = (y * w + x) * 4;
+        px.push([data[i], data[i + 1], data[i + 2]]);
+      };
+      if (photo.face) {
+        const f = photo.face;
+        const faceW = Math.hypot(f[454].x - f[234].x, f[454].y - f[234].y);
+        const rad = Math.max(3, Math.round(faceW * 0.07));
+        [50, 280, 205, 425, 151].forEach(idx => {
+          const cx = Math.round(f[idx].x), cy = Math.round(f[idx].y);
+          for (let dy = -rad; dy <= rad; dy++) for (let dx = -rad; dx <= rad; dx++) {
+            if (dx * dx + dy * dy <= rad * rad) push(cx + dx, cy + dy);
+          }
+        });
       } else {
-        suggested = brightness >= 175 ? 'summer' : 'winter';
+        const sx = Math.floor(w * 0.35), sy = Math.floor(h * 0.25), ex = Math.floor(w * 0.65), ey = Math.floor(h * 0.5);
+        for (let y = sy; y < ey; y += 2) for (let x = sx; x < ex; x += 2) {
+          const i = (y * w + x) * 4;
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          if (r >= g * 0.95 && r > 40) push(x, y); // 머리카락·푸른 배경 걸러내기
+        }
       }
+      if (px.length < 30) return null;
+      // 그림자(어두운 25%)와 번들거림(밝은 15%)을 빼고 가운데 값만 사용
+      px.sort((p, q) => lumaOf(p[0], p[1], p[2]) - lumaOf(q[0], q[1], q[2]));
+      const core = px.slice(Math.floor(px.length * 0.25), Math.ceil(px.length * 0.85));
+      const clip = px.filter(p => Math.max(p[0], p[1], p[2]) >= 250).length / px.length;
+      return {
+        r: median(core.map(p => p[0])), g: median(core.map(p => p[1])), b: median(core.map(p => p[2])),
+        clip, count: px.length
+      };
+    }
 
-      state.selectedSeason = suggested;
+    // 조명 색·밝기 추정: 흰 종이를 지정했으면 그것을, 아니면 사진에서 가장 밝은 부분을 기준으로
+    function estimateLight() {
+      if (photo.white) {
+        const lin = [srgbToLin(photo.white.r), srgbToLin(photo.white.g), srgbToLin(photo.white.b)];
+        const Y = lumaOf(lin[0], lin[1], lin[2]);
+        return { mode: 'paper', gains: lin.map(c => clampNum(Y / Math.max(c, 1e-4), 0.5, 2)), exposure: clampNum(0.85 / Math.max(Y, 1e-4), 0.7, 4), limited: false };
+      }
+      const { data } = photo.orig;
+      const samples = [];
+      for (let i = 0; i < data.length; i += 4 * 11) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (Math.max(r, g, b) >= 250) continue; // 하얗게 날아간 곳은 색 정보가 없어요
+        samples.push([lumaOf(r, g, b), r, g, b]);
+      }
+      if (samples.length < 50) return { mode: 'auto', gains: [1, 1, 1], exposure: 1, limited: true };
+      samples.sort((p, q) => q[0] - p[0]);
+      const top = samples.slice(0, Math.max(20, Math.floor(samples.length * 0.05)));
+      const lin = [1, 2, 3].map(k => top.reduce((s, p) => s + srgbToLin(p[k]), 0) / top.length);
+      const Y = lumaOf(lin[0], lin[1], lin[2]);
+      const raw = lin.map(c => Y / Math.max(c, 1e-4));
+      const gains = raw.map(v => clampNum(v, 0.6, 1.7));
+      const limited = raw.some((v, k) => Math.abs(v - gains[k]) > 0.01);
+      return { mode: 'auto', gains, exposure: clampNum(0.8 / Math.max(Y, 1e-4), 1, 4), limited };
+    }
+
+    const SEASON_BY_AXIS = { warm: { light: 'spring', deep: 'autumn' }, cool: { light: 'summer', deep: 'winter' } };
+
+    function computeTone() {
+      if (!photo.orig) return { ok: false, reason: 'nophoto' };
+      const skin = collectSkin();
+      if (!skin) return { ok: false, reason: 'noskin' };
+      const rawY = lumaOf(skin.r, skin.g, skin.b);
+      if (rawY < TONE_CFG.minSkinY) return { ok: false, reason: 'dark', skin };
+      if (skin.clip > TONE_CFG.maxClip) return { ok: false, reason: 'bright', skin };
+      const light = estimateLight();
+      const lin = [skin.r, skin.g, skin.b].map((c, k) => clampNum(srgbToLin(c) * light.gains[k] * light.exposure, 0, 1));
+      const lab = linToLab(lin[0], lin[1], lin[2]);
+      const hue = Math.atan2(lab.b, lab.a) * 180 / Math.PI;
+      const warmScore = (hue - TONE_CFG.warmHue) / TONE_CFG.hueBand;
+      const lightScore = (lab.L - TONE_CFG.lightL) / TONE_CFG.lightBand;
+      const temp = warmScore >= 0 ? 'warm' : 'cool';
+      const depth = lightScore >= 0 ? 'light' : 'deep';
+      const season = SEASON_BY_AXIS[temp][depth];
+      const alts = [];
+      if (Math.abs(warmScore) < 1) alts.push(SEASON_BY_AXIS[temp === 'warm' ? 'cool' : 'warm'][depth]);
+      if (Math.abs(lightScore) < 1) alts.push(SEASON_BY_AXIS[temp][depth === 'light' ? 'deep' : 'light']);
+      let conf = alts.length === 0 ? 2 : alts.length === 1 ? 1 : 0;
+      if (light.mode === 'auto' && conf > 1) conf = 1;      // 흰 종이 없이 자동 보정이면 '보통'까지만
+      if (light.limited || !photo.face) conf = Math.min(conf, 0);
+      return {
+        ok: true, skin, light, lab, hue, warmScore, lightScore, temp, depth, season, alts, conf,
+        before: [Math.round(skin.r), Math.round(skin.g), Math.round(skin.b)],
+        after: lin.map(linToSrgb)
+      };
+    }
+
+    async function analyzePhotoTone() {
+      const box = document.getElementById('autoToneBox');
+      if (!state.hasCustomPhoto || !photo.orig) {
+        showToast('먼저 사진을 찍거나 올려 주세요!');
+        return;
+      }
+      if (photo.ready) { showToast('사진을 살펴보는 중이에요…'); await photo.ready; }
+      const t = computeTone();
+      box.classList.remove('hidden');
+      if (!t.ok) {
+        const msg = {
+          dark: '사진이 너무 어두워서 색을 읽기 어려워요. 창가나 조명 아래처럼 <strong>밝은 곳에서 얼굴에 빛이 오게</strong> 다시 찍어 주세요.',
+          bright: '얼굴이 하얗게 날아가서 색을 읽기 어려워요. 조명·창문을 <strong>정면으로 받지 않게</strong> 살짝 돌려서 다시 찍어 주세요.',
+          noskin: '얼굴 피부를 찾지 못했어요. <strong>얼굴이 화면 가운데에 크게</strong> 오도록 다시 찍어 주세요.',
+          nophoto: '먼저 사진을 찍거나 올려 주세요.'
+        }[t.reason];
+        box.innerHTML = `<strong>판정 보류:</strong> ${msg}`;
+        showToast('판정 보류! 사진을 다시 찍어 볼까요?');
+        return;
+      }
+      state.selectedSeason = t.season;
       renderSeasonSelector();
       renderTop3Palette();
 
-      const box = document.getElementById('autoToneBox');
-      box.classList.remove('hidden');
+      const chip = c => `<span style="display:inline-block;width:14px;height:14px;border-radius:50%;border:1px solid #332824;vertical-align:-2px;background:rgb(${c.join(',')})"></span>`;
+      const tempText = Math.abs(t.warmScore) < 1
+        ? `웜·쿨 <strong>경계</strong> (${t.temp === 'warm' ? '웜' : '쿨'} 쪽으로 살짝)`
+        : `<strong>${t.temp === 'warm' ? '노란 기가 도는 웜' : '붉은·푸른 기가 도는 쿨'}</strong> 쪽`;
+      const depthText = Math.abs(t.lightScore) < 1
+        ? `밝기 <strong>중간</strong> (${t.depth === 'light' ? '밝은' : '차분한'} 쪽으로 살짝)`
+        : `<strong>${t.depth === 'light' ? '밝은' : '차분하고 깊은'}</strong> 쪽`;
+      const confText = ['낮음', '보통', '높음'][t.conf];
+      const altText = t.alts.length ? ` <strong>${t.alts.map(id => SEASONS[id].name).join(' · ')}</strong>도 꼭 같이 대보세요.` : '';
+      const lightText = t.light.mode === 'paper'
+        ? '흰 종이 기준 정밀 보정'
+        : `자동 조명 보정${t.light.limited ? ' (조명 색이 강해서 다 바로잡지 못했어요)' : ''}`;
+      const sampleText = photo.face ? '볼·이마 피부' : '화면 가운데 피부(얼굴 인식 없이 간단 분석)';
       box.innerHTML = `
-        <strong>참고용 색감 분석 결과:</strong> 중앙 피부 평균 RGB(${Math.round(r)}, ${Math.round(g)}, ${Math.round(b)}) 기준
-        <strong>${SEASONS[suggested].name}</strong> 경향이 보여요. (조명에 따라 달라질 수 있으니 5색 시트로 직접 확인해 주세요!)
+        <strong>참고용 색감 분석</strong> · 확신 정도 <strong>${confText}</strong><br/>
+        • 읽은 곳: ${sampleText} · 보정: ${lightText}<br/>
+        • 피부색: 찍힌 그대로 ${chip(t.before)} → 보정 후 ${chip(t.after)}<br/>
+        • 색감: ${tempText} · 밝기: ${depthText}<br/>
+        • 출발점 추천: <strong>${SEASONS[t.season].name}</strong>부터 대보세요.${altText}<br/>
+        <span style="opacity:.55">측정값: 색상각 ${t.hue.toFixed(0)}° (기준 ${TONE_CFG.warmHue}°) · 밝기 L ${t.lab.L.toFixed(0)} (기준 ${TONE_CFG.lightL})</span><br/>
+        <span style="opacity:.75">카메라 사진은 참고만! 진짜 진단은 5색 시트와 키트로 직접 확인해요.${t.light.mode === 'auto' ? ' 얼굴 옆에 흰 종이를 들고 찍은 뒤 <strong>흰 종이로 정밀 보정</strong>을 누르면 더 정확해져요.' : ''}</span>
       `;
-      showToast(`사진 색감 분석: ${SEASONS[suggested].name} 추천!`);
+      showToast(`색감 분석: ${SEASONS[t.season].name}부터 대보세요! (확신 ${confText})`);
+    }
+
+    // ---- 흰 종이 정밀 보정 ----
+    function updateWhiteBtn() {
+      const btn = document.getElementById('pickWhiteBtn');
+      if (!btn) return;
+      btn.textContent = state.pickWhite ? '사진 속 흰 종이를 눌러 주세요 (취소)' : photo.white ? '흰 종이 기준 적용됨 ✓ (다시 지정)' : '흰 종이로 정밀 보정';
+      btn.style.background = state.pickWhite ? '#F4C430' : photo.white ? '#E4EED8' : '#FFFDF7';
+    }
+
+    function initPhotoEngineUI() {
+      document.querySelectorAll('[data-bg-mode]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          photo.bg = btn.dataset.bgMode;
+          document.querySelectorAll('[data-bg-mode]').forEach(b => { b.style.background = b === btn ? '#E2EEF9' : '#FFFDF7'; });
+          renderPhoto();
+        });
+      });
+      document.getElementById('pickWhiteBtn').addEventListener('click', () => {
+        if (!state.hasCustomPhoto || !photo.orig) { showToast('먼저 흰 종이를 얼굴 옆에 들고 사진을 찍어 주세요!'); return; }
+        state.pickWhite = !state.pickWhite;
+        renderPhoto(state.pickWhite); // 고르는 동안은 원본 사진을 보여줘요
+        updateWhiteBtn();
+      });
+      document.querySelector('.drape-stage').addEventListener('click', (e) => {
+        if (!state.pickWhite || !photo.orig) return;
+        const canvas = document.getElementById('photoCanvas');
+        const rect = canvas.getBoundingClientRect();
+        const w = photo.orig.width, h = photo.orig.height;
+        const scale = Math.max(rect.width / w, rect.height / h); // object-cover
+        const x = Math.round((e.clientX - rect.left - (rect.width - w * scale) / 2) / scale);
+        const y = Math.round((e.clientY - rect.top - (rect.height - h * scale) / 2) / scale);
+        const rs = [], gs = [], bs = [];
+        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+          const i = (yy * w + xx) * 4;
+          rs.push(photo.orig.data[i]); gs.push(photo.orig.data[i + 1]); bs.push(photo.orig.data[i + 2]);
+        }
+        if (!rs.length) return;
+        const wr = median(rs), wg = median(gs), wb = median(bs);
+        if (Math.max(wr, wg, wb) >= 250) { showToast('그 부분은 하얗게 날아가서 기준으로 쓸 수 없어요. 종이의 다른 곳을 눌러 주세요.'); return; }
+        if (lumaOf(wr, wg, wb) < 70) { showToast('너무 어두운 곳이에요. 흰 종이를 정확히 눌러 주세요.'); return; }
+        photo.white = { r: wr, g: wg, b: wb };
+        state.pickWhite = false;
+        renderPhoto();
+        updateWhiteBtn();
+        showToast('흰 종이 기준을 잡았어요! 이제 사진 색감 자동 분석을 눌러 보세요.');
+      });
     }
 
     function renderFiveColorTabs() {
