@@ -387,7 +387,7 @@
           </div>
 
           <div class="drape-stage aspect-[4/4.3] bg-[#FAF0D7] flex items-center justify-center">
-            <video id="cameraVideo" autoplay playsinline muted class="hidden w-full h-full object-cover"></video>
+            <video id="cameraVideo" autoplay playsinline muted class="hidden w-full h-full object-cover" style="transform: scaleX(-1);"></video>
             <canvas id="photoCanvas" class="w-full h-full object-cover"></canvas>
             <div id="capeLayer" class="cape-overlay"></div>
             <div id="drapeCollar" class="drape-collar" style="background-color: #F88379;">
@@ -1014,7 +1014,12 @@
         canvas.width = video.videoWidth || 480;
         canvas.height = video.videoHeight || 516;
         const ctx = canvas.getContext('2d');
+        // 거울처럼 보이도록 좌우반전해서 저장 (미리보기와 같은 방향)
+        ctx.save();
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        ctx.restore();
         state.camStream.getTracks().forEach(t => t.stop());
         state.camStream = null;
         video.classList.add('hidden');
